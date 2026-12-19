@@ -7,6 +7,7 @@ import {
   lstatSync,
   mkdirSync,
   openSync,
+  readdirSync,
   readFileSync,
   readlinkSync,
   readSync,
@@ -244,23 +245,49 @@ function loadAsarHeader(archive) {
   }
 }
 
-function asarLookup(header, entry) {
+function asarNode(header, entry) {
   let node = header;
   for (const part of entry.split('/').filter(Boolean)) {
     node = node?.files?.[part];
     if (!node) return null;
   }
+  return node;
+}
+
+function asarLookup(header, entry) {
+  const node = asarNode(header, entry);
   return node && !node.files ? node : null;
+}
+
+function listAsarFiles(header, directory) {
+  const root = asarNode(header, directory);
+  if (!root?.files) return [];
+  const files = [];
+  const visit = (node, prefix) => {
+    for (const [name, child] of Object.entries(node.files)) {
+      const path = `${prefix}/${name}`;
+      if (child.files) visit(child, path);
+      else if (!child.link) files.push({ path, node: child });
+    }
+  };
+  visit(root, directory);
+  return files;
+}
+
+function readPackedAsarFile(fd, node, entry) {
+  if (typeof node.size !== 'number') throw new Error(`Cannot resolve ${entry}`);
+  // File bytes follow the header pickle, including its 4-byte alignment padding.
+  const headerPickleSize = readExact(fd, 8, 0).readUInt32LE(4);
+  return readExact(fd, node.size, 8 + headerPickleSize + Number(node.offset));
 }
 
 function readAsarFile(archive, entry) {
   const { fd, header } = loadAsarHeader(archive);
   try {
     const node = asarLookup(header, entry);
-    if (!node || typeof node.size !== 'number') throw new Error(`Cannot resolve ${entry}`);
-    // File bytes follow the header pickle, including its 4-byte alignment padding.
-    const headerPickleSize = readExact(fd, 8, 0).readUInt32LE(4);
-    return readExact(fd, node.size, 8 + headerPickleSize + Number(node.offset));
+    if (!node) throw new Error(`Cannot resolve ${entry}`);
+    if (node.unpacked) return readFileSync(join(`${archive}.unpacked`, ...entry.split('/')));
+    return readPackedAsarFile(fd, node, entry);
   } finally {
     closeSync(fd);
   }
@@ -340,12 +367,56 @@ function unpackedDepsPath(archive) {
   return `${archive}.unpacked/dist/deps`;
 }
 
+function daemonDirectory(entry) {
+  const parts = entry.split('/').filter(Boolean);
+  parts.pop();
+  if (parts.length === 0) throw new Error(`Daemon entry has no directory: ${entry}`);
+  return parts.join('/');
+}
+
+function pruneExtractedDaemonFiles(extractRoot, directory, keep) {
+  const root = join(extractRoot, directory);
+  if (!existsSync(root)) return;
+  const visit = (current, prefix) => {
+    for (const name of readdirSync(current)) {
+      const relative = prefix ? `${prefix}/${name}` : name;
+      const path = join(current, name);
+      const stat = lstatSync(path);
+      if (stat.isDirectory()) {
+        visit(path, relative);
+        if (readdirSync(path).length === 0) rmSync(path, { recursive: true, force: true });
+      } else if (!keep.has(relative)) {
+        rmSync(path, { force: true });
+      }
+    }
+  };
+  visit(root, directory);
+}
+
+function extractDaemonDirectory(archive, directory, extractRoot) {
+  const { fd, header } = loadAsarHeader(archive);
+  try {
+    const files = listAsarFiles(header, directory);
+    if (files.length === 0) throw new Error(`Cannot resolve daemon directory: ${directory}`);
+    const keep = new Set(files.map(({ path }) => path));
+    for (const { path, node } of files) {
+      const bytes = node.unpacked
+        ? readFileSync(join(`${archive}.unpacked`, ...path.split('/')))
+        : readPackedAsarFile(fd, node, path);
+      writeExtractedFile(join(extractRoot, path), bytes);
+    }
+    pruneExtractedDaemonFiles(extractRoot, directory, keep);
+  } finally {
+    closeSync(fd);
+  }
+}
+
 function prepareDaemonLaunch(script = DAEMON_SCRIPT, extractRoot = join(DATA_ROOT, 'extracted-client')) {
   const virtual = asarVirtualPath(script);
   if (!virtual) return localRequire.resolve(script);
   resolveDaemonEntry(script);
+  extractDaemonDirectory(virtual.archive, daemonDirectory(virtual.entry), extractRoot);
   const dest = join(extractRoot, virtual.entry);
-  writeExtractedFile(dest, readAsarFile(virtual.archive, virtual.entry));
   const unpackedDeps = unpackedDepsPath(virtual.archive);
   if (existsSync(unpackedDeps)) ensureSymlink(unpackedDeps, join(extractRoot, 'dist', 'deps'));
   return dest;

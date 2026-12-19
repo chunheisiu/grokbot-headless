@@ -39,7 +39,7 @@ The official Grok Bot desktop application normally performs these tasks:
 5. Send startup data through Node IPC.
 6. Renew credentials and restart the daemon when necessary.
 
-This project performs only those management tasks. It starts the official `dist/local-exec-daemon/main.cjs` entry with the system Node binary (`process.execPath`), which does not create an Electron window or renderer. When that entry lives inside `app.asar`, the controller extracts it beside a `dist/deps` link to the package's unpacked natives.
+This project performs only those management tasks. It starts the official `dist/local-exec-daemon/main.cjs` entry with the system Node binary (`process.execPath`), which does not create an Electron window or renderer. When that entry lives inside `app.asar`, the controller extracts the daemon directory, including sibling modules required by `main.cjs`, beside a `dist/deps` link to the package's unpacked natives. Each start rewrites those extracted files from the installed archive.
 
 ```text
 Grok Bot service

@@ -37,6 +37,7 @@ import {
 const DISCOVERY_WRITER = `
 const fs = require('node:fs');
 const path = require('node:path');
+const runtime = require('./local-exec-machine-runtime.cjs');
 process.on('message', (bootstrap) => {
   const { ELECTRON_RUN_AS_NODE, SAND_PACKAGED, SAND_DATA_ROOT, SAND_CLIENT_APP_VERSION } = process.env;
   fs.writeFileSync(
@@ -46,6 +47,7 @@ process.on('message', (bootstrap) => {
       bootstrap,
       execPath: process.execPath,
       script: process.argv[1],
+      runtime,
       env: { ELECTRON_RUN_AS_NODE, SAND_PACKAGED, SAND_DATA_ROOT, SAND_CLIENT_APP_VERSION },
     }),
   );
@@ -272,6 +274,7 @@ test('asar extract loads dist/local-exec-daemon/main.cjs for system node', () =>
     writeAsar(archive, {
       'package.json': '{"version":"0.66.0"}\n',
       [daemonEntry]: DISCOVERY_WRITER,
+      'dist/local-exec-daemon/local-exec-machine-runtime.cjs': 'module.exports = { runtime: true };\n',
     });
     const extractRoot = join(directory, 'extracted-client');
     const script = prepareDaemonLaunch(`${archive}/${daemonEntry}`, extractRoot);
@@ -279,6 +282,118 @@ test('asar extract loads dist/local-exec-daemon/main.cjs for system node', () =>
     assert.equal(readFileSync(script, 'utf8'), DISCOVERY_WRITER);
     assert.equal(readlinkSync(join(extractRoot, 'dist', 'deps')), unpackedDeps);
     assert.equal(resolveDaemonEntry(`${archive}/${daemonEntry}`), daemonEntry);
+  } finally {
+    rmSync(directory, { recursive: true, force: true });
+  }
+});
+
+test('asar extract writes daemon sibling files beside main.cjs', () => {
+  const directory = mkdtempSync(join(tmpdir(), 'grok-bot-daemon-siblings-'));
+  try {
+    const archive = join(directory, 'app.asar');
+    const daemonEntry = 'dist/local-exec-daemon/main.cjs';
+    const siblings = {
+      [daemonEntry]: "module.exports = require('./local-exec-machine-runtime.cjs');\n",
+      'dist/local-exec-daemon/entry.cjs': 'module.exports = { entry: true };\n',
+      'dist/local-exec-daemon/jimp-minimal.cjs': 'module.exports = { jimp: true };\n',
+      'dist/local-exec-daemon/local-exec-machine-runtime.cjs': 'module.exports = { runtime: true };\n',
+      'dist/local-exec-daemon/messages-worker.cjs': 'module.exports = { worker: true };\n',
+      'dist/local-exec-daemon/sentry-runtime.cjs': 'module.exports = { sentry: true };\n',
+    };
+    writeAsar(archive, {
+      'package.json': '{"version":"1.13.1"}\n',
+      'dist/other.cjs': 'module.exports = { other: true };\n',
+      ...siblings,
+    });
+    const extractRoot = join(directory, 'extracted-client');
+    const script = prepareDaemonLaunch(`${archive}/${daemonEntry}`, extractRoot);
+    assert.equal(script, join(extractRoot, daemonEntry));
+    for (const [path, content] of Object.entries(siblings)) {
+      assert.equal(readFileSync(join(extractRoot, path), 'utf8'), content);
+    }
+    assert.equal(existsSync(join(extractRoot, 'dist', 'other.cjs')), false);
+    assert.equal(existsSync(join(extractRoot, 'package.json')), false);
+  } finally {
+    rmSync(directory, { recursive: true, force: true });
+  }
+});
+
+test('asar extract refreshes daemon siblings when the archive changes', () => {
+  const directory = mkdtempSync(join(tmpdir(), 'grok-bot-daemon-refresh-'));
+  try {
+    const archive = join(directory, 'app.asar');
+    const daemonEntry = 'dist/local-exec-daemon/main.cjs';
+    const extractRoot = join(directory, 'extracted-client');
+    writeAsar(archive, {
+      [daemonEntry]: 'module.exports = { version: 1 };\n',
+      'dist/local-exec-daemon/local-exec-machine-runtime.cjs': 'module.exports = { runtime: 1 };\n',
+      'dist/local-exec-daemon/legacy.cjs': 'module.exports = { legacy: true };\n',
+    });
+    prepareDaemonLaunch(`${archive}/${daemonEntry}`, extractRoot);
+    writeFileSync(join(extractRoot, 'dist', 'local-exec-daemon', 'stale.cjs'), 'stale\n');
+
+    writeAsar(archive, {
+      [daemonEntry]: 'module.exports = { version: 2 };\n',
+      'dist/local-exec-daemon/local-exec-machine-runtime.cjs': 'module.exports = { runtime: 2 };\n',
+      'dist/local-exec-daemon/sentry-runtime.cjs': 'module.exports = { sentry: 2 };\n',
+    });
+    prepareDaemonLaunch(`${archive}/${daemonEntry}`, extractRoot);
+
+    assert.equal(readFileSync(join(extractRoot, daemonEntry), 'utf8'), 'module.exports = { version: 2 };\n');
+    assert.equal(
+      readFileSync(join(extractRoot, 'dist', 'local-exec-daemon', 'local-exec-machine-runtime.cjs'), 'utf8'),
+      'module.exports = { runtime: 2 };\n',
+    );
+    assert.equal(
+      readFileSync(join(extractRoot, 'dist', 'local-exec-daemon', 'sentry-runtime.cjs'), 'utf8'),
+      'module.exports = { sentry: 2 };\n',
+    );
+    assert.equal(existsSync(join(extractRoot, 'dist', 'local-exec-daemon', 'legacy.cjs')), false);
+    assert.equal(existsSync(join(extractRoot, 'dist', 'local-exec-daemon', 'stale.cjs')), false);
+  } finally {
+    rmSync(directory, { recursive: true, force: true });
+  }
+});
+
+test('asar extract copies unpacked daemon siblings from app.asar.unpacked', () => {
+  const directory = mkdtempSync(join(tmpdir(), 'grok-bot-daemon-unpacked-'));
+  try {
+    const archive = join(directory, 'app.asar');
+    const daemonEntry = 'dist/local-exec-daemon/main.cjs';
+    const sibling = 'dist/local-exec-daemon/local-exec-machine-runtime.cjs';
+    const unpackedSibling = join(directory, 'app.asar.unpacked', 'dist', 'local-exec-daemon');
+    mkdirSync(unpackedSibling, { recursive: true });
+    writeFileSync(join(unpackedSibling, 'local-exec-machine-runtime.cjs'), 'module.exports = { unpacked: true };\n');
+    const packedMain = Buffer.from("module.exports = require('./local-exec-machine-runtime.cjs');\n");
+    const tree = {
+      files: {
+        dist: {
+          files: {
+            'local-exec-daemon': {
+              files: {
+                'main.cjs': { size: packedMain.length, offset: '0' },
+                'local-exec-machine-runtime.cjs': { size: 42, unpacked: true },
+              },
+            },
+          },
+        },
+      },
+    };
+    const json = Buffer.from(JSON.stringify(tree));
+    const header = Buffer.alloc(16);
+    header.writeUInt32LE(4, 0);
+    header.writeUInt32LE(json.length + 8, 4);
+    header.writeUInt32LE(json.length + 4, 8);
+    header.writeUInt32LE(json.length, 12);
+    writeFileSync(archive, Buffer.concat([header, json, packedMain]));
+
+    const extractRoot = join(directory, 'extracted-client');
+    prepareDaemonLaunch(`${archive}/${daemonEntry}`, extractRoot);
+    assert.equal(readFileSync(join(extractRoot, daemonEntry), 'utf8'), packedMain.toString());
+    assert.equal(
+      readFileSync(join(extractRoot, sibling), 'utf8'),
+      'module.exports = { unpacked: true };\n',
+    );
   } finally {
     rmSync(directory, { recursive: true, force: true });
   }
@@ -293,7 +408,10 @@ test('system-node child keeps SAND_* and writes local-exec-daemon.json', async (
   try {
     const archive = join(directory, 'app.asar');
     const daemonEntry = 'dist/local-exec-daemon/main.cjs';
-    writeAsar(archive, { [daemonEntry]: DISCOVERY_WRITER });
+    writeAsar(archive, {
+      [daemonEntry]: DISCOVERY_WRITER,
+      'dist/local-exec-daemon/local-exec-machine-runtime.cjs': 'module.exports = { runtime: true };\n',
+    });
     const script = prepareDaemonLaunch(`${archive}/${daemonEntry}`, join(directory, 'extracted-client'));
     assert.equal(existsSync(discovery), false, 'controller must not write discovery before spawn');
     child = spawnDaemon('machine-launch-1', {
@@ -309,6 +427,7 @@ test('system-node child keeps SAND_* and writes local-exec-daemon.json', async (
     assert.equal(record.pid, child.pid);
     assert.equal(record.execPath, process.execPath);
     assert.equal(record.script, script);
+    assert.deepEqual(record.runtime, { runtime: true });
     assert.deepEqual(record.bootstrap, {
       type: 'sand-local-exec-file-key',
       key: null,
